@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const bridgeCommand = "omp-bridge"
+
 const helpText = `Usage:
   omp-bridge -name HOST -peer OTHER
   omp-bridge -name HOST -peer OTHER -ssh DEST [-remote /absolute/omp-bridge]
@@ -33,6 +35,7 @@ Mac: omp-bridge -name mac -peer desktop -ssh desktop -remote /tmp/omp-bridge
 Remote wrappers may set OMP_DAEMON_DIR before exec; ordinary shell/profile
 initialization is not guaranteed. SSH uses existing authentication and known
 host keys, refuses prompts/unknown hosts, disables forwards and host-key updates.
+The local SSH client is always /usr/bin/ssh on Linux and macOS.
 This program changes no SSH configuration and installs no permanent service.
 
 Each real remote session becomes a local worker PID in agent://peers?all,
@@ -93,7 +96,7 @@ func sshArguments(dest, remote, name, peer string) ([]string, error) {
 	if !sshDestination.MatchString(dest) {
 		return nil, errors.New("invalid SSH destination (use a configured host alias)")
 	}
-	if remote != "omp-bridge" && !filepath.IsAbs(remote) {
+	if remote != bridgeCommand && !filepath.IsAbs(remote) {
 		return nil, errors.New("-remote must be an absolute executable path")
 	}
 	if strings.ContainsAny(remote, "\x00\r\n") {
@@ -105,12 +108,12 @@ func sshArguments(dest, remote, name, peer string) ([]string, error) {
 	return []string{"-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "--", dest, command}, nil
 }
 func execute(args []string) error {
-	fs := flag.NewFlagSet("omp-bridge", flag.ContinueOnError)
+	fs := flag.NewFlagSet(bridgeCommand, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	name := fs.String("name", "", "this endpoint's hostname label")
 	peer := fs.String("peer", "", "expected opposite endpoint's hostname label")
 	dest := fs.String("ssh", "", "start the partner over noninteractive SSH")
-	remote := fs.String("remote", "omp-bridge", "remote executable (absolute path)")
+	remote := fs.String("remote", bridgeCommand, "remote executable (absolute path)")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, helpText) }
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -121,7 +124,7 @@ func execute(args []string) error {
 	if fs.NArg() != 0 || !hostName.MatchString(*name) || !hostName.MatchString(*peer) || *name == *peer {
 		return errors.New("supply distinct -name and -peer host labels; see -help")
 	}
-	if *dest == "" && *remote != "omp-bridge" {
+	if *dest == "" && *remote != bridgeCommand {
 		return errors.New("-remote requires -ssh")
 	}
 	if os.Getenv("OMP_DAEMON_TCP") != "" {
@@ -148,7 +151,7 @@ func execute(args []string) error {
 		if err != nil {
 			return err
 		}
-		cmd := exec.Command("ssh", argv...)
+		cmd := exec.Command("/usr/bin/ssh", argv...)
 		cmd.Stderr = os.Stderr
 		input, err := cmd.StdinPipe()
 		if err != nil {
@@ -162,7 +165,10 @@ func execute(args []string) error {
 		if err = cmd.Start(); err != nil {
 			input.Close()
 			output.Close()
-			return errors.New("cannot start SSH partner")
+			if errors.Is(err, os.ErrNotExist) {
+				return errors.New("SSH requires /usr/bin/ssh; install the OpenSSH client at that path")
+			}
+			return errors.New("cannot execute /usr/bin/ssh; check the OpenSSH client installation and permissions")
 		}
 		defer stopSSH(cmd, input, output)
 		in = output
@@ -188,7 +194,7 @@ func stopSSH(cmd *exec.Cmd, input, output io.Closer) {
 
 func main() {
 	if err := execute(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "omp-bridge:", err)
+		fmt.Fprintln(os.Stderr, bridgeCommand+":", err)
 		os.Exit(1)
 	}
 }

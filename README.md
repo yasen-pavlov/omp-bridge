@@ -57,7 +57,7 @@ also been run live between a Linux and a macOS host over SSH, with stock OMP
 ## Install
 
 Install omp-bridge on both hosts. Besides OMP it needs only the system `/bin/cat`,
-and `ssh` on the host that starts the link.
+and the system OpenSSH client at `/usr/bin/ssh` on the host that starts the link.
 
 ### From a release
 
@@ -119,8 +119,9 @@ Prerequisites on both hosts:
 - `task.crossInstance` is enabled (stock default). Messaging subagents also needs
   `task.peerMessaging` (stock default). If you turned them off:
   `omp config set task.crossInstance true`.
-- From the starting host, `ssh desktop true` works without any prompt, with the
-  host key already in `known_hosts`.
+- From the starting host, `/usr/bin/ssh desktop true` works without any prompt,
+  with the host key already in `known_hosts`. The bridge always runs
+  `/usr/bin/ssh`, never an `ssh` found on `PATH`.
 
 Start the link from the laptop, in a spare terminal:
 
@@ -173,10 +174,11 @@ omp-bridge is native two-way messaging, not a sandbox. Linking two hosts means:
 - An SSH key that can log in on the far host normally grants a full shell, not
   just the bridge.
 
-The SSH client runs with `BatchMode=yes`, `StrictHostKeyChecking=yes`,
-`UpdateHostKeys=no`, all forwarding off, no connection sharing and no local
-commands. It uses your existing SSH configuration and authentication and never
-modifies it.
+The bridge itself always runs `/usr/bin/ssh`. A `ProxyJump` or `ProxyCommand` in
+your SSH configuration can still run other programs. The SSH client runs with
+`BatchMode=yes`, `StrictHostKeyChecking=yes`, `UpdateHostKeys=no`, all forwarding
+off, no connection sharing and no local commands. It uses your existing SSH
+configuration and authentication and never modifies it.
 
 To limit what the link's key can do, give it a dedicated key with a forced command
 on the far host, in `~/.ssh/authorized_keys`:
