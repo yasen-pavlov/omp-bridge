@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build release archives
+    if: github.repository == 'yasen-pavlov/omp-bridge' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Validate version tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            printf 'Invalid version tag: %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+      - name: Check out tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Race-test source
+        run: go test -race ./...
+      - name: Build and verify licensed archives
+        run: bash scripts/package.sh "$RUNNER_TEMP/release-assets"
+      - name: Preserve release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            ${{ runner.temp }}/release-assets/omp-bridge_linux_amd64.tar.gz
+            ${{ runner.temp }}/release-assets/omp-bridge_linux_arm64.tar.gz
+            ${{ runner.temp }}/release-assets/omp-bridge_darwin_amd64.tar.gz
+            ${{ runner.temp }}/release-assets/omp-bridge_darwin_arm64.tar.gz
+            ${{ runner.temp }}/release-assets/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish experimental release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # No source checkout or build script receives the publishing credential.
+      - name: Retrieve verified archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+      - name: Recheck archive checksums
+        working-directory: release-assets
+        run: sha256sum -c SHA256SUMS
+      - name: Verify signed tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          # Require GitHub to recognize a valid signature on an annotated tag.
+          # Also reject a tag moved away from the commit built by this run.
+          tag_sha=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object | select(.type == "tag") | .sha')
+          if [[ ! "$tag_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'Release requires a signed annotated tag.\n' >&2
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/git/tags/$tag_sha" | jq -e --arg commit "$GITHUB_SHA" \
+            '.verification.verified == true and .object.type == "commit" and .object.sha == $commit' >/dev/null
+          # Upload to one draft first: a failed upload must not expose a partial
+          # public release. Existing releases are never replaced or clobbered.
+          gh release create "$RELEASE_TAG" \
+            release-assets/omp-bridge_linux_amd64.tar.gz \
+            release-assets/omp-bridge_linux_arm64.tar.gz \
+            release-assets/omp-bridge_darwin_amd64.tar.gz \
+            release-assets/omp-bridge_darwin_arm64.tar.gz \
+            release-assets/SHA256SUMS \
+            --verify-tag --draft --prerelease --title "$RELEASE_TAG" \
+            --notes 'Experimental standalone omp-bridge for stock OMP 19.5.1 and 19.6.0 on Linux and macOS. Verify downloads against SHA256SUMS. Archives contain the project and Go toolchain licenses. The Git tag is signed; binaries are not Developer ID signed or notarized.'
+          gh release edit "$RELEASE_TAG" --draft=false

@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  go:
+    name: Go (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            printf 'Run gofmt on:\n%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Test with race detector
+        run: go test -race ./...
+
+  stock-smoke:
+    name: Stock OMP (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Upstream release asset digests, cross-checked against SHA256SUMS.txt.
+          # Updating OMP also requires reviewing the bridge compatibility boundary.
+          - version: 19.5.1
+            sha256: c87d455208e2bb0787f5ede29384272aff0b1be833fe303cc53c0d494a893148
+          - version: 19.6.0
+            sha256: 7e2a5ce837f9924b7f7f3fbd5f74577fdccf08f97e42876d4481472e27c26d7c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Verify stock binary and exercise isolated native messaging
+        env:
+          OMP_VERSION: ${{ matrix.version }}
+          OMP_SHA256: ${{ matrix.sha256 }}
+        run: |
+          work="$(mktemp -d /tmp/omp-ci-XXXXXX)"
+          trap 'rm -rf -- "$work"' EXIT
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 180 \
+            "https://github.com/can1357/oh-my-pi/releases/download/v${OMP_VERSION}/omp-linux-x64" \
+            --output "$work/omp"
+          printf '%s  %s\n' "$OMP_SHA256" "$work/omp" | sha256sum --check --strict
+          chmod 700 "$work/omp"
+          go build -trimpath -buildvcs=false -o "$work/omp-bridge" .
+          # The harness creates fresh HOME/XDG/daemon directories, strips inherited
+          # credentials/settings, and uses only its loopback scripted model.
+          timeout --signal=TERM --kill-after=30s 5m \
+            python3 -I smoke/check.py "$work/omp-bridge" --omp "$work/omp" --timeout 60
+
+  sonar:
+    name: Sonar
+    if: >-
+      vars.SONAR_ENABLED == 'true' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Generate Go coverage without OMP or credentials
+        run: go test -covermode=atomic -coverprofile=coverage.out ./...
+      - name: Scan and enforce quality gate
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        with:
+          scannerVersion: 8.5.0.16571
+          args: >-
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
