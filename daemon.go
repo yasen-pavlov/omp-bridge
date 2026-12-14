@@ -107,66 +107,75 @@ func lockDaemon(dir string) (*os.File, error) {
 	// Keep the lock inode in place: unlinking a held flock permits a second lock.
 	fd, err := syscall.Open(filepath.Join(dir, "omp-bridge.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
-		return nil, errors.New("cannot open bridge lock in existing daemon directory")
+		return nil, bridgeFailure("configuration", "cannot open bridge lock in existing daemon directory")
 	}
 	f := os.NewFile(uintptr(fd), "bridge lock")
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, errors.New("another bridge already owns this daemon")
+		return nil, bridgeFailure("configuration", "another bridge already owns this daemon")
 	}
 	return f, nil
 }
 
 type daemonConn struct {
 	net.Conn
-	r *bufio.Reader
+	r    *bufio.Reader
+	info daemonInfo
 }
 
-func supportedDaemonBuild(build string) bool {
-	release, _, _ := strings.Cut(build, "+")
-	return release == "19.5.1" || release == "19.6.0"
+func probeDaemon(dir string) (daemonInfo, error) {
+	d, info, err := daemonHandshake(dir, os.Getpid())
+	if d != nil {
+		d.Close()
+	}
+	return info, err
 }
-
 func connectDaemon(dir string, pid int) (*daemonConn, error) {
+	d, _, err := daemonHandshake(dir, pid)
+	return d, err
+}
+func daemonHandshake(dir string, pid int) (*daemonConn, daemonInfo, error) {
 	// Read only; the bridge never creates a token or starts/upgrades a daemon.
 	token, err := os.ReadFile(filepath.Join(dir, "token"))
 	if err != nil {
-		return nil, errors.New("cannot read existing daemon token")
+		code := "auth"
+		if errors.Is(err, os.ErrNotExist) {
+			code = "unavailable"
+		}
+		return nil, daemonInfo{}, bridgeFailure(code, "cannot read existing daemon token")
 	}
 	secret := strings.TrimSpace(string(token))
 	if secret == "" || len(secret) > 4096 {
-		return nil, errors.New("invalid daemon token")
+		return nil, daemonInfo{}, bridgeFailure("auth", "invalid daemon token")
 	}
 	conn, err := net.DialTimeout("unix", socketPath(dir), 3*time.Second)
 	if err != nil {
-		return nil, errors.New("existing local Unix daemon is unavailable")
+		code := "transport"
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+			code = "unavailable"
+		}
+		return nil, daemonInfo{}, bridgeFailure(code, "existing local Unix daemon connection failed")
 	}
-	d := &daemonConn{conn, bufio.NewReader(conn)}
+	d := &daemonConn{Conn: conn, r: bufio.NewReader(conn)}
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	hello := map[string]any{"v": 1, "token": secret, "client": map[string]any{"pid": pid, "build": stockBuild, "exe": []string{}}}
 	if err = d.writeJSON(hello); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, daemonInfo{}, err
 	}
 	line, err := readLine(d.r)
 	if err != nil {
 		conn.Close()
-		return nil, errors.New("daemon hello failed")
+		return nil, daemonInfo{}, frameReadFailure(err, "daemon welcome exceeds framing limit", "daemon hello failed")
 	}
-	var welcome struct {
-		V      int `json:"v"`
-		Daemon struct {
-			PID   int    `json:"pid"`
-			Build string `json:"build"`
-		} `json:"daemon"`
-		Caps map[string]int `json:"caps"`
-	}
-	if json.Unmarshal(line, &welcome) != nil || welcome.V != 1 || !supportedDaemonBuild(welcome.Daemon.Build) || welcome.Caps["agents"] != 3 {
+	info, err := decodeWelcome(line)
+	if err != nil {
 		conn.Close()
-		return nil, errors.New("requires stock OMP 19.5.1 or 19.6.0 daemon protocol 1 / agents mesh 3")
+		return nil, info, err
 	}
+	d.info = info
 	conn.SetDeadline(time.Time{})
-	return d, nil
+	return d, info, nil
 }
 func (d *daemonConn) writeJSON(v any) error {
 	data, err := json.Marshal(v)
@@ -202,7 +211,7 @@ func (d *daemonConn) request(id, op string, extra map[string]any, out any) error
 	}
 	line, err := readLine(d.r)
 	if err != nil {
-		return errors.New("daemon control response failed")
+		return frameReadFailure(err, "daemon control response exceeds framing limit", "daemon control response failed")
 	}
 	var response struct {
 		ID     string          `json:"id"`
@@ -210,30 +219,39 @@ func (d *daemonConn) request(id, op string, extra map[string]any, out any) error
 		Result json.RawMessage `json:"result"`
 	}
 	// Never report server error strings: control errors can contain private paths.
-	if json.Unmarshal(line, &response) != nil || response.ID != id || !response.OK {
+	fields, err := nativeObjectKeys(line, []string{"id", "ok"}, []string{"result", "error"})
+	if uniqueJSON(line) != nil || err != nil || json.Unmarshal(line, &response) != nil || response.ID != id {
+		return incompatible("invalid daemon control response")
+	}
+	if !response.OK {
+		var text string
+		if fields["result"] != nil || json.Unmarshal(fields["error"], &text) != nil {
+			return incompatible("invalid daemon control refusal")
+		}
 		return errors.New("daemon rejected bridge operation")
+	}
+	if _, ok := fields["result"]; !ok || fields["error"] != nil {
+		return incompatible("invalid daemon control result envelope")
 	}
 	if out != nil {
 		if err := json.Unmarshal(response.Result, out); err != nil {
-			return errors.New("invalid daemon operation result")
+			return incompatible("invalid daemon operation result")
 		}
 	}
 	return nil
 }
 func openRoom(control *daemonConn) (string, error) {
-	var result struct {
-		Unit struct {
-			ID string `json:"id"`
-		} `json:"unit"`
-	}
+	var result map[string]json.RawMessage
 	err := control.request("open", "open", map[string]any{"kind": "agents", "scope": map[string]string{"kind": "global"}, "key": "room", "label": "agent mesh"}, &result)
 	if err != nil {
 		return "", err
 	}
-	if result.Unit.ID == "" {
-		return "", errors.New("missing mesh room unit")
+	var unit map[string]json.RawMessage
+	var id string
+	if json.Unmarshal(result["unit"], &unit) != nil || json.Unmarshal(unit["id"], &id) != nil || id == "" || len(id) > 256 {
+		return "", incompatible("missing or invalid mesh room unit")
 	}
-	return result.Unit.ID, nil
+	return id, nil
 }
 func attachRoom(dir, unit string, pid int) (*daemonConn, error) {
 	d, err := connectDaemon(dir, pid)

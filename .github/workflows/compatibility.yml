@@ -1,0 +1,110 @@
+name: Compatibility
+
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Optional stable OMP version to retest in addition to latest
+        required: false
+        type: string
+
+# Only the trusted reporter can write. No credentials or caches cross job boundaries.
+permissions: {}
+
+concurrency:
+  group: upstream-compatibility
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  discover:
+    name: Discover stable releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      pending: ${{ steps.plan.outputs.pending }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test release planning, verification and reporting offline
+        run: python3 -I -B -m unittest discover -s smoke -p 'test_*.py'
+      - name: Plan every unverified stable release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && '--force' || '' }}
+          TARGET_VERSION: ${{ inputs.target || '' }}
+        run: python3 -I scripts/compat.py discover --repo "$REPOSITORY" --target "$TARGET_VERSION" ${FORCE:+"$FORCE"}
+
+  smoke:
+    name: Compatibility (${{ matrix.platform }} / ${{ matrix.target }})
+    needs: discover
+    if: needs.discover.outputs.pending == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Confirm native runner architecture
+        env:
+          EXPECTED_KERNEL: ${{ matrix.kernel }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: test "$(uname -s)" = "$EXPECTED_KERNEL" && test "$(uname -m)" = "$EXPECTED_ARCH"
+      - name: Build the checked-in bridge
+        env:
+          BRIDGE_PATH: ${{ runner.temp }}/omp-bridge
+        run: go build -trimpath -buildvcs=false -o "$BRIDGE_PATH" .
+      - name: Verify release digests and run every ordered pair in disposable profiles
+        env:
+          COMPAT_PLAN: ${{ needs.discover.outputs.plan }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET_VERSION: ${{ matrix.target }}
+          BRIDGE_PATH: ${{ runner.temp }}/omp-bridge
+        run: python3 -I scripts/compat.py run --platform "$PLATFORM" --target "$TARGET_VERSION" --bridge "$BRIDGE_PATH"
+
+  report:
+    name: Publish compatibility report
+    needs: [discover, smoke]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      # Fresh checkout, no upstream executables, caches or artifacts. Conclusions
+      # come from the GitHub Jobs API, never from an upstream-controlled file.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Persist passing observations and deduplicate failure issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          COMPAT_PLAN: ${{ needs.discover.outputs.plan }}
+        run: python3 -I scripts/compat_report.py --repo "$REPOSITORY" --run-id "$RUN_ID"

@@ -93,6 +93,10 @@ jobs:
             '.verification.verified == true and .object.type == "commit" and .object.sha == $commit' >/dev/null
           # Upload to one draft first: a failed upload must not expose a partial
           # public release. Existing releases are never replaced or clobbered.
+          notes='Experimental standalone omp-bridge for Linux and macOS. Verify downloads against SHA256SUMS. Archives contain the project and Go toolchain licenses. The Git tag is signed; binaries are not Developer ID signed or notarized.'
+          if [[ "$RELEASE_TAG" == v0.2.0 ]]; then
+            notes='Experimental omp-bridge v0.2.0 for Linux and macOS. Upgrade both endpoints together: private bridge protocol v3 is incompatible with v0.1.0. Tested at release time with stock OMP 19.5.1 and 19.6.0; other stable releases >=19.5.1 connect only with compatible daemon/mesh protocols, not a guarantee of future compatibility. Includes read-only status/doctor, private bounded diagnostics, opt-in compatibility notifications and daily compatibility reports. Verify downloads against SHA256SUMS. Archives contain the project and Go toolchain licenses. The Git tag is signed; binaries are not Developer ID signed or notarized.'
+          fi
           gh release create "$RELEASE_TAG" \
             release-assets/omp-bridge_linux_amd64.tar.gz \
             release-assets/omp-bridge_linux_arm64.tar.gz \
@@ -100,5 +104,5 @@ jobs:
             release-assets/omp-bridge_darwin_arm64.tar.gz \
             release-assets/SHA256SUMS \
             --verify-tag --draft --prerelease --title "$RELEASE_TAG" \
-            --notes 'Experimental standalone omp-bridge for stock OMP 19.5.1 and 19.6.0 on Linux and macOS. Verify downloads against SHA256SUMS. Archives contain the project and Go toolchain licenses. The Git tag is signed; binaries are not Developer ID signed or notarized.'
+            --notes "$notes"
           gh release edit "$RELEASE_TAG" --draft=false

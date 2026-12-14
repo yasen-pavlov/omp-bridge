@@ -13,15 +13,16 @@ import (
 	"unicode/utf8"
 )
 
-// Private v2 bridge handshake identity, distinct from supported daemon releases.
+// Private bridge versions are independent of OMP daemon releases.
 const stockBuild = "19.6.0"
-const wireVersion = 2
+const wireVersion = 3
 const maxFrame = 1024 * 1024
 const maxNativeFrame = 16 * 1024 * 1024
 const maxPeers = 128
 const maxPending = 1024
 
 var errFrameTooLarge = errors.New("encoded frame exceeds delivery limit")
+var errInvalidUTF8 = incompatible("invalid UTF-8 frame")
 
 var hostName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 var agentName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
@@ -68,21 +69,23 @@ type nativeFrame struct {
 	Receipt   receipt      `json:"receipt,omitempty"`
 }
 type frame struct {
-	T        string    `json:"t"`
-	Version  int       `json:"version,omitempty"`
-	Build    string    `json:"build,omitempty"`
-	Name     string    `json:"name,omitempty"`
-	Peer     string    `json:"peer,omitempty"`
-	Key      string    `json:"key,omitempty"`
-	Meta     *metadata `json:"meta,omitempty"`
-	ID       string    `json:"id,omitempty"`
-	Source   string    `json:"source,omitempty"`
-	Target   string    `json:"target,omitempty"`
-	From     string    `json:"from,omitempty"`
-	To       string    `json:"to,omitempty"`
-	Body     string    `json:"body,omitempty"`
-	Progress bool      `json:"progress,omitempty"`
-	Receipt  *receipt  `json:"receipt,omitempty"`
+	T        string      `json:"t"`
+	Version  int         `json:"version,omitempty"`
+	Build    string      `json:"build,omitempty"`
+	Daemon   *daemonInfo `json:"daemon,omitempty"`
+	Code     string      `json:"code,omitempty"`
+	Name     string      `json:"name,omitempty"`
+	Peer     string      `json:"peer,omitempty"`
+	Key      string      `json:"key,omitempty"`
+	Meta     *metadata   `json:"meta,omitempty"`
+	ID       string      `json:"id,omitempty"`
+	Source   string      `json:"source,omitempty"`
+	Target   string      `json:"target,omitempty"`
+	From     string      `json:"from,omitempty"`
+	To       string      `json:"to,omitempty"`
+	Body     string      `json:"body,omitempty"`
+	Progress bool        `json:"progress,omitempty"`
+	Receipt  *receipt    `json:"receipt,omitempty"`
 }
 
 // ReadSlice retains bytes coalesced after the attach response in this same
@@ -99,7 +102,7 @@ func readLineLimit(r *bufio.Reader, limit int) ([]byte, error) {
 		}
 		if len(line) == 0 && err == nil {
 			if !utf8.Valid(part) {
-				return nil, errors.New("invalid UTF-8 frame")
+				return nil, errInvalidUTF8
 			}
 			return part[:len(part)-1], nil
 		}
@@ -114,7 +117,7 @@ func readLineLimit(r *bufio.Reader, limit int) ([]byte, error) {
 			return nil, err
 		}
 		if !utf8.Valid(line) {
-			return nil, errors.New("invalid UTF-8 frame")
+			return nil, errInvalidUTF8
 		}
 		return line[:len(line)-1], nil
 	}
@@ -220,8 +223,8 @@ func (f frame) MarshalJSON() ([]byte, error) {
 	return json.Marshal(plain(f))
 }
 
-// Validate exact keys before Go's case-insensitive struct decoding. The sole
-// nullable field is a child's sessionFile, which must never name a local file.
+// Validate exact keys before Go's case-insensitive struct decoding. Only
+// sessionFile may be null; private wire metadata additionally forbids paths.
 func objectKeys(raw []byte, required, optional []string) (map[string]json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
@@ -235,7 +238,7 @@ func validateKeys(fields map[string]json.RawMessage, required, optional []string
 			return errors.New("unknown wire field")
 		}
 		null := bytes.Equal(bytes.TrimSpace(value), []byte("null"))
-		if (key == "sessionFile") != null {
+		if key != "sessionFile" && null {
 			return errors.New("invalid null or session file")
 		}
 	}
@@ -246,8 +249,15 @@ func validateKeys(fields map[string]json.RawMessage, required, optional []string
 	}
 	return nil
 }
-func decodeFrame(data []byte) (frame, error) {
-	var f frame
+func validHandshakeHosts(f frame) bool {
+	return hostName.MatchString(f.Name) && hostName.MatchString(f.Peer) && f.Name != f.Peer
+}
+func decodeFrame(data []byte) (f frame, err error) {
+	defer func() {
+		if err != nil {
+			err = incompatible("invalid private bridge protocol or frame; install the same bridge version on both endpoints")
+		}
+	}()
 	if len(data)+1 > maxFrame {
 		return f, errFrameTooLarge
 	}
@@ -261,7 +271,9 @@ func decodeFrame(data []byte) (frame, error) {
 	var required, optional []string
 	switch f.T {
 	case "hello":
-		required = []string{"t", "version", "build", "name", "peer"}
+		required = []string{"t", "version", "build", "name", "peer", "daemon"}
+	case "refuse":
+		required = []string{"t", "version", "name", "peer", "code"}
 	case "state":
 		required = []string{"t", "key", "meta"}
 	case "withdraw":
@@ -279,47 +291,69 @@ func decodeFrame(data []byte) (frame, error) {
 	if err := validateKeys(envelope, required, optional); err != nil {
 		return f, err
 	}
-	fields := envelope
-	if f.T == "state" {
-		meta, err := objectKeys(fields["meta"], []string{"status", "agents"}, []string{"title", "lastActivity"})
-		if err != nil {
-			return f, err
-		}
-		var agents []json.RawMessage
-		if json.Unmarshal(meta["agents"], &agents) != nil || len(agents) > 256 {
-			return f, errors.New("invalid wire agents")
-		}
-		for _, raw := range agents {
-			if _, err := objectKeys(raw, []string{"id", "status"}, []string{"sessionFile"}); err != nil {
-				return f, err
-			}
-		}
-	}
-	if f.T == "receipt" {
-		if _, err := objectKeys(fields["receipt"], []string{"to", "outcome"}, []string{"error"}); err != nil {
-			return f, err
-		}
+	if err := validateFrameObjects(f.T, envelope); err != nil {
+		return f, err
 	}
 	if json.Unmarshal(data, &f) != nil {
 		return f, errors.New("invalid wire schema")
 	}
-	valid := false
-	switch f.T {
-	case "hello":
-		valid = f.Version == wireVersion && f.Build == stockBuild && hostName.MatchString(f.Name) && hostName.MatchString(f.Peer) && f.Name != f.Peer
-	case "state":
-		valid = opaqueID.MatchString(f.Key) && f.Meta != nil && f.Meta.valid()
-	case "withdraw":
-		valid = opaqueID.MatchString(f.Key)
-	case "send":
-		valid = opaqueID.MatchString(f.ID) && opaqueID.MatchString(f.Source) && opaqueID.MatchString(f.Target) && agentName.MatchString(f.From) && agentName.MatchString(f.To)
-	case "receipt":
-		valid = opaqueID.MatchString(f.ID) && f.Receipt != nil && f.Receipt.valid()
-	case "ping":
-		valid = true
-	}
-	if !valid {
+	if !f.valid() {
 		return f, errors.New("invalid wire frame")
 	}
+	if f.T == "hello" {
+		// Compatibility coverage belongs to this receiving binary, not a
+		// remote bridge patch's potentially different build-time tested set.
+		f.Daemon.Tested = testedDaemonBuild(f.Daemon.Build)
+	}
 	return f, nil
+}
+func validateFrameObjects(kind string, fields map[string]json.RawMessage) error {
+	switch kind {
+	case "hello":
+		_, err := objectKeys(fields["daemon"], []string{"build", "protocol", "mesh", "tested"}, nil)
+		return err
+	case "receipt":
+		_, err := objectKeys(fields["receipt"], []string{"to", "outcome"}, []string{"error"})
+		return err
+	case "state":
+		meta, err := objectKeys(fields["meta"], []string{"status", "agents"}, []string{"title", "lastActivity"})
+		if err != nil {
+			return err
+		}
+		var agents []json.RawMessage
+		if json.Unmarshal(meta["agents"], &agents) != nil || len(agents) > 256 {
+			return errors.New("invalid wire agents")
+		}
+		for _, raw := range agents {
+			if _, err := objectKeys(raw, []string{"id", "status"}, []string{"sessionFile"}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+func (f frame) validHello() bool {
+	return f.Version == wireVersion && validDaemonBuild(f.Build) && f.Daemon != nil && f.Daemon.valid() && validHandshakeHosts(f)
+}
+func (f frame) validDelivery() bool {
+	return opaqueID.MatchString(f.ID) && opaqueID.MatchString(f.Source) && opaqueID.MatchString(f.Target) && agentName.MatchString(f.From) && agentName.MatchString(f.To)
+}
+func (f frame) valid() bool {
+	switch f.T {
+	case "hello":
+		return f.validHello()
+	case "refuse":
+		return f.Version == wireVersion && f.Code == "incompatible" && validHandshakeHosts(f)
+	case "state":
+		return opaqueID.MatchString(f.Key) && f.Meta != nil && f.Meta.valid()
+	case "withdraw":
+		return opaqueID.MatchString(f.Key)
+	case "send":
+		return f.validDelivery()
+	case "receipt":
+		return opaqueID.MatchString(f.ID) && f.Receipt != nil && f.Receipt.valid()
+	case "ping":
+		return true
+	}
+	return false
 }
