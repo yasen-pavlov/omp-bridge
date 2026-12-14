@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box stock OMP 19.5.1/19.6.0 bridge gate; Python 3.10+ standard library only."""
+"""Black-box stable OMP >=19.5.1 bridge gate; Python 3.10+ standard library only."""
 
 import argparse
 import collections
@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 
-SUPPORTED_VERSIONS = ("19.5.1", "19.6.0")
+STABLE_VERSION = re.compile(
+    r"omp/((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(?:\+[0-9]+)?", re.ASCII)
 MAX_LINE = 8 * 1024 * 1024
 SSH_OPTIONS = ["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
                "-oUpdateHostKeys=no", "-oForwardAgent=no", "-oPermitLocalCommand=no",
@@ -43,6 +44,14 @@ def executable(value):
     found = shutil.which(value)
     require(found is not None, "Executable not found: " + value)
     return str(Path(found).resolve(strict=True))
+
+
+def fixture_version(output):
+    match = STABLE_VERSION.fullmatch(output)
+    require(match is not None, "Fixture requires a stable stock OMP version")
+    require(tuple(map(int, match[1].split("."))) >= (19, 5, 1),
+            "Fixture requires stable stock OMP >=19.5.1")
+    return output.removeprefix("omp/")
 
 
 def send(stream, value):
@@ -156,7 +165,7 @@ def clean_environment(root, omp):
              "XDG_DATA_HOME": root / "data", "XDG_STATE_HOME": root / "state",
              "XDG_CACHE_HOME": root / "cache", "XDG_RUNTIME_DIR": root / "run",
              "OMP_DAEMON_DIR": root / "d", "PI_NATIVES_DIR": root / "native"}
-    for path in [agent, *paths.values()]:
+    for path in [*paths.values(), agent]:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
     # No inherited PI/OMP, credentials, proxy, extension, telemetry, SSH, Bun or
     # provider variables. Absolute omp is already resolved. XDG stays under root
@@ -299,10 +308,8 @@ class Fixture:
         result = subprocess.run([omp, "--version"], env=self.env, cwd=self.cwd,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         version_output = result.stdout.decode().strip()
-        require(result.returncode == 0 and
-                version_output in {"omp/" + version for version in SUPPORTED_VERSIONS},
-                "Fixture requires stock omp " + " or ".join(SUPPORTED_VERSIONS))
-        self.version = version_output.removeprefix("omp/")
+        require(result.returncode == 0, "Stock OMP version command failed")
+        self.version = fixture_version(version_output)
         self.model = ScriptedModel(self.args.nonce)
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
         model_config = {"providers": {"smoke": {
@@ -354,8 +361,8 @@ class Fixture:
         wrapper.write_text("#!/bin/sh\nexec " + shlex.join([
             sys.executable, "-I", str(Path(__file__).resolve()), "--endpoint", str(self.root)]) + ' "$@"\n')
         wrapper.chmod(0o700)
-        return {"version": self.version, "pid": self.rpc.process.pid, "wrapper": str(wrapper),
-                "root": str(self.root), "platform": sys.platform}
+        return {"version": self.version, "build": self.build, "pid": self.rpc.process.pid,
+                "wrapper": str(wrapper), "root": str(self.root), "platform": sys.platform}
 
     def spawn(self, argv, label, *, env=None):
         log = open(self.root / (label + ".stderr"), "wb")
@@ -381,8 +388,10 @@ class Fixture:
                                               "client": {"pid": os.getpid(), "build": self.version, "exe": []}})
                                 welcome = json.loads(stream.readline(MAX_LINE))
                                 identity = welcome.get("daemon", {})
-                                require(identity.get("build", "").split("+", 1)[0] == self.version,
+                                build = fixture_version("omp/" + identity.get("build", ""))
+                                require(build.split("+", 1)[0] == self.version.split("+", 1)[0],
                                         "Isolated daemon build does not match fixture executable " + self.version)
+                                self.build = build
                                 require(identity.get("pid") == self.daemon.pid,
                                         "Daemon handshake reached an unowned process")
                                 send(stream, {"id": "ready", "op": "ping"})
@@ -478,6 +487,12 @@ class Fixture:
             require(self.model.problem is None, self.model.problem or "Model error")
             return {"settled": state.get("isSettled"), "streaming": state.get("isStreaming"),
                     "incoming": incoming, "writes": writes, "starts": starts, "wakes": wakes}
+        if kind == "diagnostics":
+            require(command.get("command") in ("status", "doctor"), "Invalid diagnostic command")
+            result = subprocess.run([self.bridge_bin, command["command"], "--json"],
+                                    env=self.env, cwd=self.cwd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=self.args.timeout)
+            return {"returncode": result.returncode, "data": json.loads(result.stdout)}
         if kind == "start_bridge":
             require(self.bridge is None, "Bridge already started")
             bridge_env = dict(self.env)
@@ -607,10 +622,37 @@ def receipt(result, expected=None):
     return outcome
 
 
+def check_diagnostics(fixture, version, connected, timeout):
+    for command in ("status", "doctor"):
+        def ready(result):
+            data = result["data"]
+            if connected:
+                counts = data.get("counts", {})
+                if (data.get("state") != "connected" or not data.get("fresh") or
+                        counts.get("local", 0) < 1 or counts.get("remote", 0) < 1):
+                    return False
+            require((result["returncode"] == 0) == connected, "Unexpected diagnostics exit status")
+            require(data.get("state") == ("connected" if connected else "disconnected"),
+                    "Diagnostics reported incorrect link state")
+            require(data.get("live") is connected, "Diagnostics reported incorrect liveness")
+            require(data.get("bridge_version") == "0.2.0" and data.get("bridge_protocol") == 3,
+                    "Diagnostics reported incorrect bridge identity")
+            require(data.get("local_daemon", {}).get("build") == version,
+                    "Diagnostics reported incorrect daemon identity")
+            if command == "doctor":
+                checks = {check.get("name"): check.get("ok") for check in data.get("checks", [])}
+                require(checks.get("bridge") is connected and checks.get("daemon") is True,
+                        "Doctor did not report fixture bridge and daemon health")
+            return True
+        eventually(lambda: fixture.command("diagnostics", command=command), ready, timeout,
+                   "live fixture diagnostics")
+
+
 def main(args):
     require(os.name == "posix" and sys.platform in ("linux", "darwin"), "Only Linux/macOS supported")
     require(args.timeout > 0 and args.timeout <= 120, "Timeout must be in (0, 120]")
     require(Path(args.bridge).is_absolute(), "Bridge path must be absolute")
+    require(not args.other_omp or not args.ssh, "--other-omp is for two local fixtures only")
     bridge = executable(args.bridge)
     nonce = uuid.uuid4().hex
     script = str(Path(__file__).resolve())
@@ -642,8 +684,8 @@ def main(args):
         else:
             b_args = [sys.executable, "-I", script, bridge, "--fixture", "--name", "B", "--nonce", nonce,
                       "--timeout", str(args.timeout)]
-            if args.omp:
-                b_args += ["--omp", args.omp]
+            if args.other_omp or args.omp:
+                b_args += ["--omp", args.other_omp or args.omp]
             b, bi = launch(b_args)
         require(a.command("read_peers") == [] and b.command("read_peers") == [],
                 "Isolated baseline unexpectedly contains peer sessions")
@@ -682,6 +724,9 @@ def main(args):
         ab = discover(a, "B")
         ba = discover(b, "A")
         print("PASS native discovery/title, one local proxy per end, no transcript paths", flush=True)
+        for fixture, info in ((a, ai), (b, bi)):
+            check_diagnostics(fixture, info["build"], True, args.timeout)
+        print("PASS status/doctor report live isolated fixtures and daemon identity", flush=True)
         before_b = b.command("snapshot")
         require(before_b["settled"] and not before_b["streaming"], "Recipient was not actually idle")
         outcome = receipt(a.command("send_ping", pid=ab["pid"]), "woken")
@@ -746,6 +791,9 @@ def main(args):
             eventually(lambda: fixture.command("read_peers"), lambda rows: rows == [],
                        args.timeout, "proxy withdrawal on link loss")
         print("PASS link teardown withdraws both proxies", flush=True)
+        for fixture, info in ((a, ai), (b, bi)):
+            check_diagnostics(fixture, info["build"], False, args.timeout)
+        print("PASS status/doctor reject the disconnected link after teardown", flush=True)
     finally:
         already_failing = sys.exc_info()[0] is not None
         for wire in wires:
@@ -781,8 +829,11 @@ def arguments():
 Two hosts, either Linux or macOS initiating (uses the real bridge -ssh mode):
   python3 check.py /absolute/local/omp-bridge --omp '/absolute/local/omp' --ssh HOST --remote-dir /absolute/staging --remote-omp '/absolute/remote/omp'
 
-Prerequisites on EACH host: Python 3.10+, executable stock omp 19.5.1 or 19.6.0
-and a native omp-bridge build. Both ends may use different supported versions;
+Two local executables (no SSH):
+  python3 check.py /absolute/omp-bridge --omp /absolute/omp-a --other-omp /absolute/omp-b
+
+Prerequisites on EACH host: Python 3.10+, executable stable stock omp >=19.5.1
+and a native omp-bridge build. Both ends may use different stable versions;
 each isolated daemon must match its own selected OMP executable's version.
 Remote staging must contain this identical check.py and
 omp-bridge; pass --remote-omp or stage an omp symlink there. Paths containing
@@ -807,6 +858,7 @@ cleanup. All artifacts are ephemeral /tmp/omp-bridge-smoke-*; no services enable
 """)
     parser.add_argument("bridge", nargs="?", help="absolute native bridge executable")
     parser.add_argument("--omp", help="OMP executable (default OMP_BIN, then PATH)")
+    parser.add_argument("--other-omp", help="second local fixture executable (default --omp)")
     parser.add_argument("--ssh", help="existing SSH destination for the far fixture")
     parser.add_argument("--remote-dir", help="absolute remote staging directory")
     parser.add_argument("--remote-omp", help="remote OMP (default OMP_BIN, staged omp, then PATH)")
@@ -825,6 +877,8 @@ cleanup. All artifacts are ephemeral /tmp/omp-bridge-smoke-*; no services enable
         parser.error("unrecognized arguments: " + " ".join(extra))
     if not args.bridge:
         parser.error("bridge is required")
+    if args.other_omp and args.ssh:
+        parser.error("--other-omp cannot be combined with --ssh")
     return args, []
 
 

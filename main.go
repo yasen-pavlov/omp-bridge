@@ -1,4 +1,4 @@
-// omp-bridge is an opt-in, transient adapter for stock OMP 19.5.1/19.6.0's
+// omp-bridge is an opt-in, transient adapter for stock OMP's
 // local native mesh. It starts no OMP instance, daemon, listener or service.
 package main
 
@@ -22,11 +22,17 @@ const bridgeCommand = "omp-bridge"
 
 const helpText = `Usage:
   omp-bridge -name HOST -peer OTHER
-  omp-bridge -name HOST -peer OTHER -ssh DEST [-remote /absolute/omp-bridge]
+  omp-bridge -name HOST -peer OTHER -ssh DEST [-remote /absolute/omp-bridge] [-notify]
+  omp-bridge status [--json]
+  omp-bridge doctor [--json]
 
-Both ends require an existing stock OMP 19.5.1 or 19.6.0 local Unix daemon
-(daemon protocol 1, agents mesh 3); these two releases may differ across hosts.
-The private v2 bridge handshake identity remains 19.6.0 on both endpoints.
+Both ends require an existing stable OMP >=19.5.1 local Unix daemon
+(daemon protocol 1, agents mesh 3). Builds 19.5.1 and 19.6.0 are tested;
+other stable builds connect only after runtime checks and warn once per side.
+Both endpoints must support private wire v3 (bridge 0.2.0); upgrade them together.
+Status and doctor inspect local state only; they never start or connect SSH.
+-notify opts both hosts into deduplicated desktop alerts for incompatibility,
+not ordinary offline/SSH failures or untested compatible builds.
 Build: go build -o /tmp/omp-bridge .
 The first form uses stdin/stdout as one trusted full-duplex framed stream.
 The second runs the symmetric partner using ssh -T (default remote command:
@@ -83,7 +89,8 @@ Safety and deliberate limits:
     (allocation reuse exits). Stock PID reuse by unrelated local sessions,
     or after reconnect/bridge exit, can still make old URLs stale/unrelated:
     rediscover peers and do not cache addresses.
-  * Stderr has diagnostics only, no message bodies. Stdout is wire-only.
+  * Stderr has diagnostics only, no message bodies. Stdout is wire-only
+    while bridging; status/doctor --json emits only JSON on stdout.
     Ctrl-C/EOF tears down workers and native registrations. A private flock
     inode omp-bridge.lock remains in the existing daemon runtime directory.
 `
@@ -92,53 +99,65 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'
 
 var sshDestination = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$`)
 
-func sshArguments(dest, remote, name, peer string) ([]string, error) {
+func sshArguments(dest, remote, name, peer string, notify bool) ([]string, error) {
 	if !sshDestination.MatchString(dest) {
-		return nil, errors.New("invalid SSH destination (use a configured host alias)")
+		return nil, bridgeFailure("configuration", "invalid SSH destination (use a configured host alias)")
 	}
 	if remote != bridgeCommand && !filepath.IsAbs(remote) {
-		return nil, errors.New("-remote must be an absolute executable path")
+		return nil, bridgeFailure("configuration", "-remote must be an absolute executable path")
 	}
 	if strings.ContainsAny(remote, "\x00\r\n") {
-		return nil, errors.New("invalid remote executable path")
+		return nil, bridgeFailure("configuration", "invalid remote executable path")
 	}
 	// A single quoted remote command is necessary: SSH always uses the account
 	// shell for commands, even when invoked with a Go argv slice.
-	command := "exec " + shellQuote(remote) + " -name " + shellQuote(peer) + " -peer " + shellQuote(name)
+	command := shellQuote(remote) + " -name " + shellQuote(peer) + " -peer " + shellQuote(name)
+	if notify {
+		// Old partners ignore this private environment preference and can still
+		// negotiate their wire version instead of exiting on an unknown flag.
+		command = "/usr/bin/env OMP_BRIDGE_NOTIFY=1 " + command
+	}
+	command = "exec " + command
 	return []string{"-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "PermitLocalCommand=no", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "--", dest, command}, nil
 }
-func execute(args []string) error {
+func execute(args []string) (result error) {
+	if len(args) > 0 && (args[0] == "status" || args[0] == "doctor") {
+		return diagnosticsCLI(args)
+	}
 	fs := flag.NewFlagSet(bridgeCommand, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	name := fs.String("name", "", "this endpoint's hostname label")
 	peer := fs.String("peer", "", "expected opposite endpoint's hostname label")
 	dest := fs.String("ssh", "", "start the partner over noninteractive SSH")
 	remote := fs.String("remote", bridgeCommand, "remote executable (absolute path)")
+	notify := fs.Bool("notify", os.Getenv("OMP_BRIDGE_NOTIFY") == "1", "alert both hosts on incompatible protocols")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, helpText) }
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return nil
 		}
-		return err
+		return bridgeFailure("configuration", "invalid command flags; see -help")
 	}
 	if fs.NArg() != 0 || !hostName.MatchString(*name) || !hostName.MatchString(*peer) || *name == *peer {
-		return errors.New("supply distinct -name and -peer host labels; see -help")
+		return bridgeFailure("configuration", "supply distinct -name and -peer host labels; see -help")
 	}
 	if *dest == "" && *remote != bridgeCommand {
-		return errors.New("-remote requires -ssh")
+		return bridgeFailure("configuration", "-remote requires -ssh")
 	}
 	if os.Getenv("OMP_DAEMON_TCP") != "" {
-		return errors.New("OMP_DAEMON_TCP is unsupported; use the existing Unix daemon")
+		return bridgeFailure("configuration", "OMP_DAEMON_TCP is unsupported; use the existing Unix daemon")
 	}
 	dir, err := daemonDirectory()
 	if err != nil {
-		return errors.New("cannot resolve daemon directory")
+		return bridgeFailure("configuration", "cannot resolve daemon directory")
 	}
 	lock, err := lockDaemon(dir)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	observer := newMonitor(dir, *name, *peer, *notify)
+	defer func() { observer.finish(result) }()
 	// A broken stdout must return EPIPE through the cleanup path, rather than
 	// take Go's default SIGPIPE exit for fd 1 before native withdrawal.
 	signal.Ignore(syscall.SIGPIPE)
@@ -147,7 +166,7 @@ func execute(args []string) error {
 	var in io.Reader = os.Stdin
 	var out io.Writer = os.Stdout
 	if *dest != "" {
-		argv, err := sshArguments(*dest, *remote, *name, *peer)
+		argv, err := sshArguments(*dest, *remote, *name, *peer, *notify)
 		if err != nil {
 			return err
 		}
@@ -174,7 +193,7 @@ func execute(args []string) error {
 		in = output
 		out = input
 	}
-	return runBridge(ctx, *name, *peer, dir, in, out)
+	return runBridge(ctx, *name, *peer, dir, in, out, observer)
 }
 
 // Close the partner's stdin first so it can withdraw its proxies and exit.

@@ -45,6 +45,9 @@ jobs:
         run: go vet ./...
       - name: Test with race detector
         run: go test -race ./...
+      - name: Test compatibility automation offline
+        if: runner.os == 'Linux'
+        run: python3 -I -B -m unittest discover -s smoke -p 'test_*.py'
 
   stock-smoke:
     name: Stock OMP (${{ matrix.version }})
@@ -94,7 +97,7 @@ jobs:
       vars.SONAR_ENABLED == 'true' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,6 +110,15 @@ jobs:
           cache: false
       - name: Generate Go coverage without OMP or credentials
         run: go test -covermode=atomic -coverprofile=coverage.out ./...
+      - name: Generate relative Python coverage without OMP or credentials
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/compat-python"
+          # PyPI cp312 manylinux x86_64 wheel; reject any substituted/new build.
+          printf 'coverage==7.10.7 --hash=sha256:314f2c326ded3f4b09be11bc282eb2fc861184bc95748ae67b360ac962770be7\n' > "$RUNNER_TEMP/compat-requirements.txt"
+          "$RUNNER_TEMP/compat-python/bin/pip" install --disable-pip-version-check --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/compat-requirements.txt"
+          printf '[run]\nrelative_files = True\nsource = scripts\n' > "$RUNNER_TEMP/compat-coveragerc"
+          "$RUNNER_TEMP/compat-python/bin/python" -I -B -m coverage run --rcfile="$RUNNER_TEMP/compat-coveragerc" --data-file="$RUNNER_TEMP/compat-coverage" -m unittest discover -s smoke -p 'test_*.py'
+          "$RUNNER_TEMP/compat-python/bin/python" -I -B -m coverage xml --rcfile="$RUNNER_TEMP/compat-coveragerc" --data-file="$RUNNER_TEMP/compat-coverage" -o compat-coverage.xml
       - name: Scan and enforce quality gate
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:

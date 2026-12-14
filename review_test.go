@@ -227,7 +227,7 @@ func TestNativeReaderAcceptsStockSizedDeliveryAndLargeReceipt(t *testing.T) {
 	local, far := net.Pipe()
 	defer local.Close()
 	defer far.Close()
-	d := &daemonConn{local, bufio.NewReader(local)}
+	d := &daemonConn{Conn: local, r: bufio.NewReader(local)}
 	p := &proxy{key: key("a"), meta: meta(), tunnel: d}
 	b.proxies[p.key] = p
 	b.locals[77] = &localSession{key: key("b"), meta: meta()}
@@ -235,7 +235,7 @@ func TestNativeReaderAcceptsStockSizedDeliveryAndLargeReceipt(t *testing.T) {
 	result := make(chan nativeFrame, 1)
 	failed := make(chan error, 1)
 	go func() {
-		if err := json.NewEncoder(far).Encode(nativeFrame{T: "deliver", ID: "large", FromPID: 77, From: "Main", To: "Main", Body: strings.Repeat("x", maxFrame+1)}); err != nil {
+		if err := json.NewEncoder(far).Encode(map[string]any{"t": "deliver", "id": "large", "fromPid": 77, "from": "Main", "to": "Main", "body": strings.Repeat("x", maxFrame+1)}); err != nil {
 			failed <- err
 			return
 		}

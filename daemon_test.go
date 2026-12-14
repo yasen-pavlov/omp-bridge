@@ -64,7 +64,7 @@ func TestProxyPublicationAndWithdrawalOwnRealPID(t *testing.T) {
 			published <- publication{err: fmt.Errorf("wrong isolated token")}
 			return
 		}
-		if _, err = io.WriteString(conn, `{"v":1,"daemon":{"pid":1,"build":"19.6.0"},"caps":{"agents":3}}`+"\n"); err != nil {
+		if _, err = io.WriteString(conn, `{"v":1,"daemon":{"pid":1,"build":"19.6.0","startedAt":1},"caps":{"agents":3}}`+"\n"); err != nil {
 			published <- publication{err: err}
 			return
 		}

@@ -94,10 +94,15 @@ func (t *transport) emit(e event) {
 }
 func (t *transport) reader(in io.Reader) {
 	r := bufio.NewReader(in)
+	handshake := true
 	for {
 		data, err := readLine(r)
 		if err != nil {
-			t.emit(event{err: errors.New("link closed; pending deliveries unconfirmed")})
+			t.emit(event{err: wireReadFailure(err, handshake)})
+			return
+		}
+		if handshake && !json.Valid(data) {
+			t.emit(event{err: bridgeFailure("configuration", "remote command wrote non-bridge output; check shell startup and the remote executable")})
 			return
 		}
 		f, err := decodeFrame(data)
@@ -105,8 +110,19 @@ func (t *transport) reader(in io.Reader) {
 			t.emit(event{err: err})
 			return
 		}
+		handshake = false
 		t.emit(event{wire: &f})
 	}
+}
+
+func wireReadFailure(err error, handshake bool) error {
+	if handshake && errors.Is(err, io.EOF) {
+		return errors.New("link closed before private bridge handshake; check SSH/remote startup and bridge versions on both endpoints")
+	}
+	if handshake && errors.Is(err, errInvalidUTF8) {
+		return bridgeFailure("configuration", "remote command wrote non-bridge output; check shell startup and the remote executable")
+	}
+	return frameReadFailure(err, "private bridge frame exceeds framing limit", "link closed; pending deliveries unconfirmed")
 }
 
 type worker struct {
@@ -190,6 +206,7 @@ type bridge struct {
 	seenOrder         []string
 	allWorkers        map[*worker]bool
 	retiredKeys       map[string]bool
+	monitor           *monitor
 }
 
 func randomID() string {
@@ -254,12 +271,12 @@ func (b *bridge) readNative(d *daemonConn, p *proxy) {
 	for {
 		data, err := readLineLimit(d.r, maxNativeFrame)
 		if err != nil {
-			b.wire.emit(event{proxy: p, err: errors.New("local mesh disconnected; deliveries unconfirmed")})
+			b.wire.emit(event{proxy: p, err: frameReadFailure(err, "local mesh frame exceeds framing limit", "local mesh disconnected; deliveries unconfirmed")})
 			return
 		}
-		var f nativeFrame
-		if json.Unmarshal(data, &f) != nil {
-			b.wire.emit(event{err: errors.New("malformed local mesh frame")})
+		f, err := decodeNativeFrame(data)
+		if err != nil {
+			b.wire.emit(event{proxy: p, err: err})
 			return
 		}
 		// Avoid queueing 16 MiB bodies already known not to fit the wire, or
@@ -350,7 +367,7 @@ func (b *bridge) addProxy(f frame) error {
 		return b.advertise(p)
 	}
 	if b.retiredKeys[f.Key] {
-		return errors.New("remote session incarnation was already withdrawn")
+		return incompatible("remote session incarnation was already withdrawn")
 	}
 	if len(b.proxies) >= maxPeers {
 		return errors.New("remote session limit exceeded")
@@ -390,7 +407,7 @@ func (b *bridge) advertise(p *proxy) error {
 func (b *bridge) removeProxy(key string) error {
 	p := b.proxies[key]
 	if p == nil {
-		return errors.New("withdrawal for unknown remote session")
+		return incompatible("withdrawal for unknown remote session")
 	}
 	if err := b.settleRelated(key); err != nil {
 		return err
@@ -420,10 +437,10 @@ func (b *bridge) native(p *proxy, f nativeFrame) error {
 				return nil
 			}
 			if pending.proxy != p {
-				return errors.New("receipt arrived on wrong proxy tunnel")
+				return incompatible("receipt arrived on wrong proxy tunnel")
 			}
 			if !f.Receipt.validOutcome() {
-				return errors.New("invalid native delivery receipt")
+				return incompatible("invalid native delivery receipt")
 			}
 			delete(b.pendingIn, f.ID)
 			// Native receipts can contain local paths; only stock outcome/error text
@@ -434,7 +451,7 @@ func (b *bridge) native(p *proxy, f nativeFrame) error {
 			}
 			return b.wire.send(frame{T: "receipt", ID: pending.id, Receipt: &r})
 		default:
-			return errors.New("unknown proxy mesh frame")
+			return incompatible("unknown proxy mesh frame")
 		}
 	}
 	switch f.T {
@@ -447,7 +464,7 @@ func (b *bridge) native(p *proxy, f nativeFrame) error {
 		present := map[int]bool{}
 		for _, p := range f.Peers {
 			if present[p.PID] {
-				return errors.New("duplicate native peer PID")
+				return incompatible("duplicate native peer PID")
 			}
 			present[p.PID] = true
 			if err := b.publishPeer(p); err != nil {
@@ -463,7 +480,7 @@ func (b *bridge) native(p *proxy, f nativeFrame) error {
 		}
 		return nil
 	default:
-		return errors.New("unexpected observer mesh frame")
+		return incompatible("unexpected observer mesh frame")
 	}
 }
 func (b *bridge) outbound(p *proxy, f nativeFrame) error {
@@ -497,7 +514,7 @@ func (b *bridge) incoming(f frame) error {
 		return b.removeProxy(f.Key)
 	case "send":
 		if b.seen[f.ID] {
-			return errors.New("duplicate wire delivery ID")
+			return incompatible("duplicate wire delivery ID")
 		}
 		b.seen[f.ID] = true
 		b.seenOrder = append(b.seenOrder, f.ID)
@@ -531,7 +548,7 @@ func (b *bridge) incoming(f frame) error {
 		r.To = p.to
 		return p.proxy.tunnel.writeJSON(map[string]any{"t": "receipt", "id": p.id, "receipt": r})
 	default:
-		return errors.New("unexpected wire handshake")
+		return incompatible("unexpected wire handshake or remote incompatibility refusal")
 	}
 }
 func (b *bridge) expire(now time.Time) error {
@@ -553,113 +570,171 @@ func (b *bridge) expire(now time.Time) error {
 	}
 	return nil
 }
-func runBridge(ctx context.Context, name, peer, dir string, in io.Reader, out io.Writer) error {
+func runBridge(ctx context.Context, name, peer, dir string, in io.Reader, out io.Writer, monitor *monitor) error {
 	ctx, cancel := context.WithCancel(ctx)
-	b := &bridge{ctx: ctx, peer: peer, dir: dir, events: make(chan event, 32), locals: map[int]*localSession{}, byKey: map[string]*localSession{}, proxies: map[string]*proxy{}, proxyPIDs: map[int]bool{}, usedPIDs: map[int]bool{}, pendingOut: map[string]pending{}, pendingIn: map[string]pending{}, seen: map[string]bool{}, allWorkers: map[*worker]bool{}, retiredKeys: map[string]bool{}}
+	b := &bridge{ctx: ctx, peer: peer, dir: dir, monitor: monitor, events: make(chan event, 32), locals: map[int]*localSession{}, byKey: map[string]*localSession{}, proxies: map[string]*proxy{}, proxyPIDs: map[int]bool{}, usedPIDs: map[int]bool{}, pendingOut: map[string]pending{}, pendingIn: map[string]pending{}, seen: map[string]bool{}, allWorkers: map[*worker]bool{}, retiredKeys: map[string]bool{}}
 	b.wire = &transport{ctx: ctx, out: out, queue: make(chan []byte, 16), events: b.events, failed: make(chan error, 1)}
 	defer func() {
 		cancel()
-		// Closing every proxy tunnel withdraws it and lets stock daemon receipts
-		// report departure. Workers exit by EOF; never signal any advertised PID.
-		for _, p := range b.proxies {
-			p.tunnel.Close()
-		}
-		if b.observer != nil {
-			b.observer.Close()
-		}
-		if b.control != nil {
-			b.control.Close()
-		}
-		for w := range b.allWorkers {
-			w.stop()
-		}
+		b.close()
 	}()
-	var err error
-	b.control, err = connectDaemon(dir, os.Getpid())
+	// Listen before checking our daemon so the opposite host can report a
+	// typed refusal even if its own daemon cannot complete the handshake.
+	go b.wire.reader(in)
+	info, err := b.connect()
+	b.monitor.local(info)
+	if err != nil {
+		if diagnosticCode(err) == "incompatible" {
+			sendRefusal(out, name, peer)
+		}
+		return err
+	}
+	warnUntested(os.Stderr, name, info)
+	go b.wire.writer()
+	remote, err := b.negotiate(name, info)
 	if err != nil {
 		return err
+	}
+	warnUntested(os.Stderr, peer, remote)
+	b.monitor.connected(remote)
+	b.monitor.update(len(b.locals), len(b.proxies))
+	go b.readNative(b.observer, nil)
+	go func() {
+		_, err := readLine(b.control.r)
+		if err == nil {
+			err = incompatible("unexpected daemon control event")
+		}
+		if diagnosticCode(err) != "incompatible" {
+			err = errors.New("daemon control connection closed")
+		}
+		b.wire.emit(event{err: err})
+	}()
+	return b.serve()
+}
+
+func (b *bridge) close() {
+	// Closing native tunnels withdraws proxies. Workers exit by EOF; never
+	// signal any advertised PID.
+	for _, p := range b.proxies {
+		p.tunnel.Close()
+	}
+	if b.observer != nil {
+		b.observer.Close()
+	}
+	if b.control != nil {
+		b.control.Close()
+	}
+	for w := range b.allWorkers {
+		w.stop()
+	}
+}
+func (b *bridge) connect() (daemonInfo, error) {
+	var info daemonInfo
+	var err error
+	b.control, info, err = daemonHandshake(b.dir, os.Getpid())
+	if err != nil {
+		return info, err
 	}
 	b.room, err = openRoom(b.control)
-	if err != nil {
-		return err
+	if err == nil {
+		b.observer, err = attachRoom(b.dir, b.room, os.Getpid())
 	}
-	b.observer, err = attachRoom(dir, b.room, os.Getpid())
-	if err != nil {
-		return err
+	return info, err
+}
+
+// Only a fixed, bounded refusal crosses the stream; raw daemon errors never do.
+// This runs before starting the queued writer, so there is no concurrent write.
+func sendRefusal(out io.Writer, name, peer string) {
+	if d, ok := out.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		d.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	}
-	go b.wire.writer()
-	go b.wire.reader(in)
-	if err = b.wire.send(frame{T: "hello", Version: wireVersion, Build: stockBuild, Name: name, Peer: peer}); err != nil {
-		return err
+	json.NewEncoder(out).Encode(frame{T: "refuse", Version: wireVersion, Name: name, Peer: peer, Code: "incompatible"})
+}
+func (b *bridge) negotiate(name string, local daemonInfo) (daemonInfo, error) {
+	if err := b.wire.send(frame{T: "hello", Version: wireVersion, Build: bridgeVersion, Daemon: &local, Name: name, Peer: b.peer}); err != nil {
+		return daemonInfo{}, err
 	}
 	// SSH ConnectTimeout does not include authentication or remote startup.
 	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-b.ctx.Done():
+		return daemonInfo{}, b.ctx.Err()
 	case <-timer.C:
-		return errors.New("link handshake timed out")
+		return daemonInfo{}, errors.New("link handshake timed out")
 	case err := <-b.wire.failed:
-		return err
+		return daemonInfo{}, err
 	case e := <-b.events:
 		if e.err != nil {
-			return e.err
+			return daemonInfo{}, e.err
 		}
-		if e.wire == nil || e.wire.T != "hello" || e.wire.Name != peer || e.wire.Peer != name {
-			return errors.New("wrong peer or missing link handshake")
+		if e.wire == nil || (e.wire.T != "hello" && e.wire.T != "refuse") {
+			return daemonInfo{}, incompatible("missing private bridge handshake")
 		}
+		if e.wire.Name != b.peer || e.wire.Peer != name {
+			return daemonInfo{}, bridgeFailure("configuration", "peer label mismatch; check -name and -peer on both endpoints")
+		}
+		if e.wire.T == "refuse" {
+			return daemonInfo{}, incompatible("remote daemon is incompatible; check doctor on the remote host")
+		}
+		return *e.wire.Daemon, nil
 	}
-	go b.readNative(b.observer, nil)
-	go func() {
-		_, err := readLine(b.control.r)
-		if err == nil {
-			err = errors.New("unexpected daemon control event")
-		}
-		b.wire.emit(event{err: errors.New("daemon control connection closed")})
-	}()
+}
+func (b *bridge) serve() error {
 	now := time.Now()
 	heartbeat := heartbeat{received: now, sent: now}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-b.ctx.Done():
+			return b.ctx.Err()
 		case err := <-b.wire.failed:
 			return err
 		case now := <-ticker.C:
-			ping, heartbeatErr := heartbeat.tick(now)
-			if heartbeatErr != nil {
-				return heartbeatErr
-			}
-			if ping {
-				if err = b.wire.send(frame{T: "ping"}); err != nil {
-					return err
-				}
-			}
-			if err = b.expire(now); err != nil {
+			if err := b.tick(&heartbeat, now); err != nil {
 				return err
 			}
 		case e := <-b.events:
-			if e.err != nil {
-				if e.proxy != nil && b.proxies[e.proxy.key] != e.proxy {
-					continue
-				}
-				if e.worker != nil && !b.allWorkers[e.worker] {
-					continue
-				}
-				return e.err
-			}
-			if e.wire != nil {
-				heartbeat.received = time.Now()
-				err = b.incoming(*e.wire)
-			} else if e.native != nil {
-				err = b.native(e.proxy, *e.native)
-			}
-			if err != nil {
+			if err := b.handleEvent(e, &heartbeat); err != nil {
 				return err
 			}
 		}
 	}
+}
+func (b *bridge) tick(heartbeat *heartbeat, now time.Time) error {
+	ping, err := heartbeat.tick(now)
+	if err != nil {
+		return err
+	}
+	if ping {
+		if err := b.wire.send(frame{T: "ping"}); err != nil {
+			return err
+		}
+	}
+	b.monitor.update(len(b.locals), len(b.proxies))
+	return b.expire(now)
+}
+func (b *bridge) handleEvent(e event, heartbeat *heartbeat) error {
+	if e.err != nil {
+		if e.proxy != nil && b.proxies[e.proxy.key] != e.proxy {
+			return nil
+		}
+		if e.worker != nil && !b.allWorkers[e.worker] {
+			return nil
+		}
+		return e.err
+	}
+	local, remote := len(b.locals), len(b.proxies)
+	var err error
+	if e.wire != nil {
+		heartbeat.received = time.Now()
+		err = b.incoming(*e.wire)
+	} else if e.native != nil {
+		err = b.native(e.proxy, *e.native)
+	}
+	if local != len(b.locals) || remote != len(b.proxies) {
+		b.monitor.update(len(b.locals), len(b.proxies))
+	}
+	return err
 }

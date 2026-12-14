@@ -8,7 +8,7 @@ It is a small, on-demand Go program: you run it in a terminal while you need the
 link, and stop it when you are done. It installs no service, opens no listening
 port, changes no OMP or SSH settings, and uses an SSH connection you already have.
 
-Status: experimental. Expect breaking changes between releases.
+Status: experimental v0.2.0. Expect breaking changes between releases.
 
 ## How it works
 
@@ -43,21 +43,48 @@ flowchart LR
 
 | Component | Supported |
 | --- | --- |
-| OMP | stock 19.5.1 and 19.6.0, terminal sessions; the two hosts may run different ones of these |
+| OMP | stable releases >=19.5.1, terminal sessions, subject to the native protocol checks below |
+| OMP builds tested at release time | 19.5.1 and 19.6.0; either may run on either host |
 | OMP native protocols | daemon protocol 1, agents mesh 3, local Unix daemon only |
-| Bridge protocol | v2; run the same omp-bridge release on both hosts |
+| Bridge protocol | v3; upgrade **both endpoints** together (v0.1.0/v2 cannot connect) |
 | Operating systems | Linux and macOS, amd64 and arm64 |
 
-Other OMP versions are refused at connect time. Windows and `OMP_DAEMON_TCP` are not
-supported. CI runs the unit tests on Linux and macOS and an isolated stock-OMP
-smoke test on Linux; see [Development](#development). The two-host smoke test has
-also been run live between a Linux and a macOS host over SSH, with stock OMP
-19.5.1 and 19.6.0.
+An untested stable OMP release may connect only when its daemon and mesh protocols
+are compatible; each endpoint warns once per link, not once per proxy. This is
+not a promise that future OMP releases work. Prereleases, malformed versions,
+versions below 19.5.1, incompatible protocols and malformed handshakes are refused.
+An optional decimal build stamp (`+123`) is accepted. Authentication and transport
+failures remain distinct from incompatibility. Windows and `OMP_DAEMON_TCP` are
+unsupported. No OMP settings are changed.
+
+The daily and manually runnable [Compatibility workflow](https://github.com/yasen-pavlov/omp-bridge/actions/workflows/compatibility.yml)
+tests newly published stable releases on Linux x64 and macOS arm64, including
+same-version and bidirectional latest/previous/floor pairs. Its public
+[compatibility matrix](https://github.com/yasen-pavlov/omp-bridge/issues?q=is%3Aissue+%22OMP+compatibility+matrix%22)
+records results and links to failures. The latest release is always included;
+older untested or failed targets use a bounded, fairly rotating backlog rather
+than rerunning all history daily. Each run selects at most six targets; the
+report shows the latest 20 while retaining all passing results. Recovered failure
+issues are closed. After a fix, use **Actions → Compatibility → Run workflow**:
+leave the optional `target` input empty to retest latest, or enter a historical
+stable OMP version to retest it as well. A green result covers only the versions
+and platforms actually tested.
+
+GitHub may disable public-repository scheduled workflows after 60 days of
+repository inactivity. Watch for its disabled-workflow email, or check
+**Actions → Compatibility** for the disabled banner and latest scheduled run.
+Use **Enable workflow** there to resume scheduling, then **Run workflow** to
+request an immediate check. There is no artificial keepalive. See
+[Development](#development) for isolated smoke tests.
 
 ## Install
 
 Install omp-bridge on both hosts. Besides OMP it needs only the system `/bin/cat`,
 and the system OpenSSH client at `/usr/bin/ssh` on the host that starts the link.
+
+For the v3 upgrade, update both endpoints together: install the SSH remote side
+first, then the initiating side. An older bridge may close before sending any
+version information; EOF before the handshake is not proof of protocol mismatch.
 
 ### From a release
 
@@ -71,7 +98,7 @@ directory, so a failed download or checksum never reaches the install step:
 ```sh
 (
   set -eu
-  version=v0.1.0
+  version=v0.2.0
   os=linux      # or darwin
   arch=amd64    # or arm64
   file="omp-bridge_${os}_${arch}.tar.gz"
@@ -148,6 +175,77 @@ full-duplex stream.
 
 Run `omp-bridge -help` for the full reference, including all limits.
 
+### Status and troubleshooting
+
+On either host, using the same daemon-directory environment as the bridge:
+
+```sh
+omp-bridge status
+omp-bridge doctor
+omp-bridge status --json
+omp-bridge doctor --json
+```
+
+`status` reads local monitoring files only. `doctor` also authenticates to the
+existing **local** Unix daemon to check its version and protocols, even when the
+link is down; it never starts a daemon, attaches to the mesh, contacts the other
+host or sends chat. Neither command changes files or starts SSH. Both exit
+nonzero for a disconnected or broken link. For ordinary offline/SSH failures,
+check both terminal OMP sessions and SSH, then rerun the link once the old bridge
+has stopped. A running bridge that is still connecting, or has stale monitoring
+data after wake, should be allowed to refresh or stopped before starting another.
+Status follows the bridge's heartbeat view after wake; recovery or timeout can
+take about 35 seconds.
+
+For a local daemon `incompatible` check, use a compatible OMP build or a newer
+bridge release. If the local daemon check is fine, run `doctor` on the other host
+and check its OMP and bridge protocols; changing bridge protocols requires
+upgrading both endpoints together. For `configuration`, check both host labels,
+any forced command and shell banners written to stdout, as well as local daemon
+configuration. Unknown stable OMP releases are not themselves a failure or an alert.
+
+Both formats report bridge version/protocol, configured host labels, daemon
+builds and tested flags, daemon/mesh protocols, session counts, freshness and a
+recent failure code. JSON uses schema `1`, with `state`, `live`, `fresh`,
+`bridge_version`, `bridge_protocol`, `hosts`, `local_daemon`, `remote_daemon`,
+`counts`, `updated_at`, `failure` and optional `recent_failure`; `doctor` adds
+entries to `checks`. `updated_at` is null before any snapshot exists. `running`
+reports a held lock and live bridge PID independently of freshness; `live`
+also requires a fresh snapshot. A running bridge may have state `connecting`
+or `stale` and failure `ok`, but still exits nonzero until connected and fresh.
+Failure codes are `ok`, `stopped`, `unavailable`, `auth`,
+`transport`, `configuration` and `incompatible`. JSON stdout contains only the
+report, including on failure; errors go to stderr.
+
+The daemon runtime directory holds owner-only `omp-bridge-status.json` (atomic
+snapshot), `omp-bridge-events.jsonl` and one rotated `.jsonl.1` file, each event
+file bounded to 32 KiB. Events contain only timestamps and fixed event/reason
+codes. Snapshots contain configured labels, protocol/version information,
+counts and the bridge process PID, never chat, session titles/IDs, usernames,
+paths, tokens or raw error text. Roster updates are coalesced to at most one
+write per second, steady-state updates to one per ten seconds; lifecycle
+transitions write immediately. Diagnostics storage failure never breaks a link.
+A connected snapshot alone is not proof of a link: status requires a held bridge
+lock, a live bridge PID and a snapshot no older than 35 seconds.
+
+Desktop compatibility alerts are opt-in:
+
+```sh
+omp-bridge -name laptop -peer desktop -ssh desktop -notify
+```
+
+Under SSH, `-notify` is forwarded as the fixed `OMP_BRIDGE_NOTIFY=1` environment
+setting via `/usr/bin/env`; SSH forced commands must still opt in themselves.
+Only actual protocol/schema incompatibility triggers an alert, potentially on
+both hosts because the partner also receives a typed refusal; sleep, ordinary SSH
+failure, wrong labels, shell banners and untested releases do not trigger alerts.
+Alerts use the fixed system `notify-send` on
+Linux (falling back to the user's `/run/user/UID/bus` for SSH) or `osascript` on
+macOS, with static text and a two-second timeout. Delivery is best effort; a
+desktop session and its notification permissions must be available. The private
+`omp-bridge-notified` marker deduplicates alerts across supervisor restarts and
+is cleared after a healthy connection. No service is installed.
+
 ### Lifecycle
 
 - The link lives exactly as long as the foreground process. Stop it with Ctrl-C;
@@ -198,7 +296,9 @@ Host desktop-bridge
 
 Then start with `omp-bridge -name laptop -peer desktop -ssh desktop-bridge`. The
 forced command ignores the requested command, so its labels must match the ones
-you start with. This setup is not exercised by CI.
+you start with. To enable alerts on that endpoint, add `-notify` to the forced
+command itself; forwarding the option from the starting host cannot override a
+forced command. This setup is not exercised by CI.
 
 ## Limitations
 
@@ -230,6 +330,7 @@ not touch your OMP settings, sessions or credentials.
 ```sh
 go build -o /tmp/omp-bridge .
 python3 smoke/check.py /tmp/omp-bridge --omp /absolute/path/to/omp
+python3 smoke/check.py /tmp/omp-bridge --omp /absolute/path/to/latest-omp --other-omp /absolute/path/to/previous-omp
 ```
 
 `python3 smoke/check.py --help` also describes a two-host run over SSH.

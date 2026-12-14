@@ -39,7 +39,7 @@ func nativePipe(t *testing.T) (*daemonConn, *bufio.Reader) {
 	t.Helper()
 	a, z := net.Pipe()
 	t.Cleanup(func() { a.Close(); z.Close() })
-	return &daemonConn{a, bufio.NewReader(a)}, bufio.NewReader(z)
+	return &daemonConn{Conn: a, r: bufio.NewReader(a)}, bufio.NewReader(z)
 }
 func readNativeTest(t *testing.T, r *bufio.Reader) nativeFrame {
 	t.Helper()
@@ -70,7 +70,7 @@ func TestAttachPreservesCoalescedFrames(t *testing.T) {
 		_, err := io.WriteString(server, "{\"id\":\"attach\",\"ok\":true,\"result\":{}}\n{\"t\":\"roster\",\"peers\":[]}\n{\"t\":\"peer\",\"peer\":{\"pid\":44}}\n")
 		done <- err
 	}()
-	d := &daemonConn{client, bufio.NewReader(client)}
+	d := &daemonConn{Conn: client, r: bufio.NewReader(client)}
 	if err := d.request("attach", "attach", map[string]any{"unit": "room"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +305,7 @@ func TestSocketRelocationAndSSHQuoting(t *testing.T) {
 	if path := socketPath(dir); !strings.HasPrefix(path, "/tmp/omp-") || !strings.HasSuffix(path, ".sock") {
 		t.Fatal("long socket not relocated")
 	}
-	args, err := sshArguments("desktop", "/tmp/a 'quoted' bridge", "mac", "desktop")
+	args, err := sshArguments("desktop", "/tmp/a 'quoted' bridge", "mac", "desktop", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestSocketRelocationAndSSHQuoting(t *testing.T) {
 			t.Fatalf("missing SSH boundary %s", option)
 		}
 	}
-	if _, err = sshArguments("-oProxyCommand=bad", "omp-bridge", "a", "b"); err == nil {
+	if _, err = sshArguments("-oProxyCommand=bad", "omp-bridge", "a", "b", false); err == nil {
 		t.Fatal("accepted SSH option injection")
 	}
 }
