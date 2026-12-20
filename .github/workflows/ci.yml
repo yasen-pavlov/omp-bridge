@@ -120,7 +120,7 @@ jobs:
           "$RUNNER_TEMP/compat-python/bin/python" -I -B -m coverage run --rcfile="$RUNNER_TEMP/compat-coveragerc" --data-file="$RUNNER_TEMP/compat-coverage" -m unittest discover -s smoke -p 'test_*.py'
           "$RUNNER_TEMP/compat-python/bin/python" -I -B -m coverage xml --rcfile="$RUNNER_TEMP/compat-coveragerc" --data-file="$RUNNER_TEMP/compat-coverage" -o compat-coverage.xml
       - name: Scan and enforce quality gate
-        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         with:
           scannerVersion: 8.5.0.16571
           args: >-
